@@ -433,9 +433,16 @@ export class OpenRouterChatLanguageModel implements LanguageModelV3 {
     const shouldOverrideFinishReason =
       hasToolCalls && hasEncryptedReasoning && choice.finish_reason === 'stop';
 
-    const effectiveFinishReason = shouldOverrideFinishReason
+    const mappedFinishReason = shouldOverrideFinishReason
       ? createFinishReason('tool-calls', choice.finish_reason ?? undefined)
       : mapOpenRouterFinishReason(choice.finish_reason);
+
+    // Infer 'tool-calls' when the model returned no valid finish_reason
+    // but tool calls are present (e.g. Kimi K2.5).
+    const effectiveFinishReason =
+      hasToolCalls && mappedFinishReason.unified === 'other'
+        ? createFinishReason('tool-calls', mappedFinishReason.raw)
+        : mappedFinishReason;
 
     return {
       content,
@@ -1038,6 +1045,12 @@ export class OpenRouterChatLanguageModel implements LanguageModelV3 {
               hasEncryptedReasoning &&
               finishReason.unified === 'stop'
             ) {
+              finishReason = createFinishReason('tool-calls', finishReason.raw);
+            }
+
+            // Infer 'tool-calls' when the model never sent a valid finish_reason
+            // but tool calls were accumulated (e.g. Kimi K2.5).
+            if (hasToolCalls && finishReason.unified === 'other') {
               finishReason = createFinishReason('tool-calls', finishReason.raw);
             }
 
