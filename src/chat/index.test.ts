@@ -201,7 +201,7 @@ describe('doGenerate', () => {
           }[]
         | null;
     } | null;
-    finish_reason?: string;
+    finish_reason?: string | null;
   } = {}) {
     server.urls['https://openrouter.ai/api/v1/chat/completions']!.response = {
       type: 'json-value',
@@ -534,6 +534,67 @@ describe('doGenerate', () => {
         toolName: 'get_weather',
       }),
     );
+  });
+
+  it('should infer finishReason as tool-calls when finish_reason is null and tool calls are present', async () => {
+    prepareJsonResponse({
+      content: '',
+      tool_calls: [
+        {
+          id: 'call_kimi_123',
+          type: 'function',
+          function: {
+            name: 'get_weather',
+            arguments: '{"location":"Tokyo"}',
+          },
+        },
+      ],
+      // Kimi K2.5 and similar models return null finish_reason with tool calls
+      finish_reason: null,
+    });
+
+    const result = await model.doGenerate({
+      prompt: TEST_PROMPT,
+    });
+
+    expect(result.finishReason).toStrictEqual({
+      unified: 'tool-calls',
+      raw: undefined,
+    });
+
+    expect(result.content).toContainEqual(
+      expect.objectContaining({
+        type: 'tool-call',
+        toolCallId: 'call_kimi_123',
+        toolName: 'get_weather',
+      }),
+    );
+  });
+
+  it('should not override valid finishReason stop when tool calls present without encrypted reasoning', async () => {
+    prepareJsonResponse({
+      content: '',
+      tool_calls: [
+        {
+          id: 'call_normal_123',
+          type: 'function',
+          function: {
+            name: 'get_weather',
+            arguments: '{"location":"London"}',
+          },
+        },
+      ],
+      finish_reason: 'stop',
+    });
+
+    const result = await model.doGenerate({
+      prompt: TEST_PROMPT,
+    });
+
+    expect(result.finishReason).toStrictEqual({
+      unified: 'stop',
+      raw: 'stop',
+    });
   });
 
   it('should default to empty JSON object when tool call arguments field is missing', async () => {
@@ -1866,6 +1927,63 @@ describe('doStream', () => {
     );
     expect(toolCallEvent?.toolName).toBe('get_weather');
     expect(toolCallEvent?.toolCallId).toBe('call_gemini3_123');
+  });
+
+  it('should infer finishReason as tool-calls in streaming when finish_reason is never sent and tool calls are present', async () => {
+    server.urls['https://openrouter.ai/api/v1/chat/completions']!.response = {
+      type: 'stream-chunks',
+      chunks: [
+        // Tool call chunk - finish_reason is null (Kimi K2.5 behavior)
+        `data: {"id":"chatcmpl-kimi","object":"chat.completion.chunk","created":1711357598,"model":"moonshotai/kimi-k2.5",` +
+          `"system_fingerprint":"fp_kimi","choices":[{"index":0,"delta":{` +
+          `"tool_calls":[{"index":0,"id":"call_kimi_456","type":"function","function":{"name":"get_weather","arguments":"{\\"city\\":\\"Tokyo\\"}"}}]},` +
+          `"logprobs":null,"finish_reason":null}]}\n\n`,
+        // Final chunk - finish_reason is still null
+        `data: {"id":"chatcmpl-kimi","object":"chat.completion.chunk","created":1711357598,"model":"moonshotai/kimi-k2.5",` +
+          `"system_fingerprint":"fp_kimi","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":null}]}\n\n`,
+        // Usage chunk
+        `data: {"id":"chatcmpl-kimi","object":"chat.completion.chunk","created":1711357598,"model":"moonshotai/kimi-k2.5",` +
+          `"system_fingerprint":"fp_kimi","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}\n\n`,
+        'data: [DONE]\n\n',
+      ],
+    };
+
+    const { stream } = await model.doStream({
+      tools: [
+        {
+          type: 'function',
+          name: 'get_weather',
+          inputSchema: {
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+            additionalProperties: false,
+            $schema: 'http://json-schema.org/draft-07/schema#',
+          },
+        },
+      ],
+      prompt: TEST_PROMPT,
+    });
+
+    const elements = await convertReadableStreamToArray(stream);
+
+    const finishEvent = elements.find(
+      (el): el is LanguageModelV3StreamPart & { type: 'finish' } =>
+        el.type === 'finish',
+    );
+
+    // Should infer 'tool-calls' when finish_reason is never set and tool calls exist
+    expect(finishEvent?.finishReason).toStrictEqual({
+      unified: 'tool-calls',
+      raw: undefined,
+    });
+
+    const toolCallEvent = elements.find(
+      (el): el is LanguageModelV3StreamPart & { type: 'tool-call' } =>
+        el.type === 'tool-call',
+    );
+    expect(toolCallEvent?.toolName).toBe('get_weather');
+    expect(toolCallEvent?.toolCallId).toBe('call_kimi_456');
   });
 
   it('should stream images', async () => {
